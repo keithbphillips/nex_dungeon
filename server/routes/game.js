@@ -1,0 +1,991 @@
+const express = require('express');
+const db = require('../db/connection');
+const ollamaService = require('../services/ollamaService');
+const { authenticateToken } = require('../middleware/auth');
+const containerManager = require('../utils/containerLogic');
+
+const router = express.Router();
+
+router.get('/player', authenticateToken, async (req, res) => {
+  try {
+    const result = await db.query(
+      'SELECT * FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    res.json(result.rows[0]);
+  } catch (error) {
+    console.error('Get player error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.get('/location/:id?', authenticateToken, async (req, res) => {
+  try {
+    let locationId = req.params.id;
+    
+    if (!locationId) {
+      const playerResult = await db.query(
+        'SELECT current_location_id FROM players WHERE user_id = $1',
+        [req.user.userId]
+      );
+      
+      if (playerResult.rows.length === 0) {
+        return res.status(404).json({ error: 'Player not found' });
+      }
+      
+      locationId = playerResult.rows[0].current_location_id;
+    }
+
+    const locationResult = await db.query(
+      'SELECT * FROM locations WHERE id = $1',
+      [locationId]
+    );
+
+    if (locationResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Location not found' });
+    }
+
+    const npcsResult = await db.query(
+      'SELECT * FROM npcs WHERE location_id = $1',
+      [locationId]
+    );
+
+    // Get traditional game objects (non-items)
+    const objectsResult = await db.query(
+      'SELECT * FROM game_objects WHERE location_id = $1',
+      [locationId]
+    );
+    
+    // Get item instances on the ground in this location
+    const itemsResult = await db.query(`
+      SELECT 
+        ii.id as instance_id,
+        ii.quantity,
+        ii.condition_durability,
+        ii.custom_properties,
+        i.*
+      FROM item_instances ii
+      JOIN items i ON ii.item_id = i.id
+      WHERE ii.location_id = $1
+    `, [locationId]);
+    
+    // Convert item instances to objects format for compatibility
+    const itemObjects = itemsResult.rows.map(item => ({
+      id: item.instance_id,
+      name: item.name,
+      description: `${item.description}${item.quantity > 1 ? ` (x${item.quantity})` : ''}`,
+      type: 'item',
+      location_id: locationId,
+      owner_player_id: null,
+      properties: {
+        item_id: item.id,
+        rarity: item.rarity,
+        can_pickup: true,
+        category: item.category,
+        item_type: item.type,
+        weight: item.weight,
+        value: item.value
+      },
+      is_interactive: true,
+      generated_by_ai: item.generated_by_ai
+    }));
+    
+    // Combine traditional objects with item instances
+    const allObjects = [...objectsResult.rows, ...itemObjects];
+
+    const playersResult = await db.query(
+      'SELECT p.id, p.name, p.level, u.username FROM players p JOIN users u ON p.user_id = u.id WHERE p.current_location_id = $1 AND p.is_online = TRUE AND p.user_id != $2',
+      [locationId, req.user.userId]
+    );
+
+    res.json({
+      location: locationResult.rows[0],
+      npcs: npcsResult.rows,
+      objects: allObjects,
+      otherPlayers: playersResult.rows
+    });
+  } catch (error) {
+    console.error('Get location error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/generate/location', authenticateToken, async (req, res) => {
+  try {
+    const { theme = 'dungeon' } = req.body;
+    
+    // Get player's current location to connect the new area
+    const playerResult = await db.query(
+      'SELECT p.level, p.current_location_id, l.coordinates_x, l.coordinates_y, l.coordinates_z, l.connections FROM players p JOIN locations l ON p.current_location_id = l.id WHERE p.user_id = $1',
+      [req.user.userId]
+    );
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player location not found' });
+    }
+
+    const playerLevel = playerResult.rows[0].level || 1;
+    const currentLocationId = playerResult.rows[0].current_location_id;
+    const currentLocation = playerResult.rows[0];
+
+    const aiResult = await ollamaService.generateLocation(playerLevel, theme);
+    
+    if (!aiResult.success) {
+      return res.status(500).json({ error: 'Failed to generate location', details: aiResult.error });
+    }
+
+    const location = aiResult.location;
+    
+    // Choose a random direction for the new connection
+    const availableDirections = ['north', 'south', 'east', 'west'];
+    const currentConnections = currentLocation.connections || {};
+    const usedDirections = Object.keys(currentConnections);
+    const freeDirections = availableDirections.filter(dir => !usedDirections.includes(dir));
+    
+    if (freeDirections.length === 0) {
+      return res.status(400).json({ error: 'No available exits from current location' });
+    }
+
+    const chosenDirection = freeDirections[Math.floor(Math.random() * freeDirections.length)];
+    const oppositeDirection = {
+      'north': 'south',
+      'south': 'north',
+      'east': 'west',
+      'west': 'east'
+    }[chosenDirection];
+
+    // Calculate new coordinates
+    let coordinates = {
+      x: currentLocation.coordinates_x,
+      y: currentLocation.coordinates_y,
+      z: currentLocation.coordinates_z
+    };
+
+    switch (chosenDirection) {
+      case 'north': coordinates.y += 1; break;
+      case 'south': coordinates.y -= 1; break;
+      case 'east': coordinates.x += 1; break;
+      case 'west': coordinates.x -= 1; break;
+    }
+
+    // Insert new location
+    const insertResult = await db.query(
+      `INSERT INTO locations (name, description, type, coordinates_x, coordinates_y, coordinates_z, connections, environment_data, generated_by_ai) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      [
+        location.name,
+        location.description,
+        location.type || 'room',
+        coordinates.x,
+        coordinates.y,
+        coordinates.z,
+        JSON.stringify({ [oppositeDirection]: currentLocationId }),
+        JSON.stringify(location.environment || {}),
+        true
+      ]
+    );
+
+    const newLocationId = insertResult.rows[0].id;
+
+    // Update current location to add connection to new location
+    const updatedCurrentConnections = { ...currentConnections, [chosenDirection]: newLocationId };
+    await db.query(
+      'UPDATE locations SET connections = $1 WHERE id = $2',
+      [JSON.stringify(updatedCurrentConnections), currentLocationId]
+    );
+
+    await db.query(
+      'INSERT INTO ai_generations (content_type, content_id, prompt_used, tokens_used) VALUES ($1, $2, $3, $4)',
+      ['location', newLocationId, 'Location generation', aiResult.tokens || 0]
+    );
+
+    res.json({
+      success: true,
+      location: insertResult.rows[0],
+      direction: chosenDirection,
+      message: `New area "${location.name}" created to the ${chosenDirection}!`
+    });
+  } catch (error) {
+    console.error('Generate location error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/generate/npc', authenticateToken, async (req, res) => {
+  try {
+    const { locationId } = req.body;
+    
+    if (!locationId) {
+      return res.status(400).json({ error: 'Location ID is required' });
+    }
+
+    const locationResult = await db.query(
+      'SELECT name, description FROM locations WHERE id = $1',
+      [locationId]
+    );
+
+    if (locationResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Location not found' });
+    }
+
+    const location = locationResult.rows[0];
+    const playerResult = await db.query(
+      'SELECT level FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    const playerLevel = playerResult.rows[0]?.level || 1;
+
+    const aiResult = await ollamaService.generateNPC(`${location.name}: ${location.description}`, playerLevel);
+    
+    if (!aiResult.success) {
+      return res.status(500).json({ error: 'Failed to generate NPC', details: aiResult.error });
+    }
+
+    const npc = aiResult.npc;
+    
+    const insertResult = await db.query(
+      `INSERT INTO npcs (name, description, location_id, personality, dialogue_state, stats, inventory, generated_by_ai) 
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [
+        npc.name,
+        npc.description,
+        locationId,
+        npc.personality || '',
+        JSON.stringify(npc.dialogue || {}),
+        JSON.stringify(npc.stats || { health: 50, level: 1 }),
+        JSON.stringify(npc.inventory || []),
+        true
+      ]
+    );
+
+    await db.query(
+      'INSERT INTO ai_generations (content_type, content_id, prompt_used, tokens_used) VALUES ($1, $2, $3, $4)',
+      ['npc', insertResult.rows[0].id, 'NPC generation', aiResult.tokens || 0]
+    );
+
+    res.json({
+      success: true,
+      npc: insertResult.rows[0]
+    });
+  } catch (error) {
+    console.error('Generate NPC error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/move', authenticateToken, async (req, res) => {
+  try {
+    const { direction } = req.body;
+    
+    const playerResult = await db.query(
+      'SELECT current_location_id FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const currentLocationId = playerResult.rows[0].current_location_id;
+    
+    const locationResult = await db.query(
+      'SELECT connections FROM locations WHERE id = $1',
+      [currentLocationId]
+    );
+
+    const connections = locationResult.rows[0]?.connections || {};
+    const targetLocationId = connections[direction];
+
+    if (!targetLocationId) {
+      return res.status(400).json({ error: 'Cannot move in that direction' });
+    }
+
+    await db.query(
+      'UPDATE players SET current_location_id = $1 WHERE user_id = $2',
+      [targetLocationId, req.user.userId]
+    );
+
+    await db.query(
+      'INSERT INTO game_events (player_id, event_type, event_data, location_id) VALUES ((SELECT id FROM players WHERE user_id = $1), $2, $3, $4)',
+      [req.user.userId, 'move', JSON.stringify({ from: currentLocationId, to: targetLocationId, direction }), targetLocationId]
+    );
+
+    res.json({ success: true, newLocationId: targetLocationId });
+  } catch (error) {
+    console.error('Move error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/npc/talk', authenticateToken, async (req, res) => {
+  try {
+    const { npcId, message } = req.body;
+    
+    const npcResult = await db.query(
+      'SELECT * FROM npcs WHERE id = $1',
+      [npcId]
+    );
+
+    if (npcResult.rows.length === 0) {
+      return res.status(404).json({ error: 'NPC not found' });
+    }
+
+    const npc = npcResult.rows[0];
+    const context = {
+      location: npc.location_id,
+      npcStats: npc.stats,
+      previousDialogue: npc.dialogue_state
+    };
+
+    const aiResult = await ollamaService.generateDialogue(
+      npc.name,
+      npc.personality,
+      message,
+      context
+    );
+
+    if (!aiResult.success) {
+      return res.status(500).json({ error: 'Failed to generate dialogue', details: aiResult.error });
+    }
+
+    await db.query(
+      'INSERT INTO game_events (player_id, event_type, event_data, location_id) VALUES ((SELECT id FROM players WHERE user_id = $1), $2, $3, $4)',
+      [req.user.userId, 'dialogue', JSON.stringify({ npcId, playerMessage: message, npcResponse: aiResult.content }), npc.location_id]
+    );
+
+    res.json({
+      success: true,
+      npcResponse: aiResult.content
+    });
+  } catch (error) {
+    console.error('NPC dialogue error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/action', authenticateToken, async (req, res) => {
+  try {
+    const { action } = req.body;
+    
+    const playerResult = await db.query(
+      'SELECT p.current_location_id, l.name as location_name, l.description FROM players p JOIN locations l ON p.current_location_id = l.id WHERE p.user_id = $1',
+      [req.user.userId]
+    );
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const location = playerResult.rows[0];
+    let response = '';
+
+    switch (action.toLowerCase()) {
+      case 'look':
+        response = `You are in ${location.location_name}. ${location.description}`;
+        
+        // Add NPCs and objects info
+        const npcsResult = await db.query('SELECT name FROM npcs WHERE location_id = $1', [location.current_location_id]);
+        const objectsResult = await db.query('SELECT name FROM game_objects WHERE location_id = $1', [location.current_location_id]);
+        
+        if (npcsResult.rows.length > 0) {
+          response += ` You see ${npcsResult.rows.map(npc => npc.name).join(', ')} here.`;
+        }
+        
+        if (objectsResult.rows.length > 0) {
+          response += ` There are some items here: ${objectsResult.rows.map(obj => obj.name).join(', ')}.`;
+        }
+        break;
+
+      case 'rest':
+        await db.query(
+          'UPDATE players SET health = LEAST(health + 10, max_health) WHERE user_id = $1',
+          [req.user.userId]
+        );
+        response = 'You take a moment to rest and recover some health (+10 HP).';
+        break;
+
+      case 'search':
+        // Search mechanic - chance to find items
+        const searchChance = Math.random();
+        if (searchChance > 0.6) {
+          response = 'You search carefully but find nothing of interest.';
+        } else if (searchChance > 0.3) {
+          response = 'You discover some interesting details about this place, but nothing valuable.';
+        } else {
+          // Generate a random item and add to inventory
+          try {
+            const locationDescription = `${location.location_name}: ${location.description}`;
+            const playerResult = await db.query('SELECT level FROM players WHERE user_id = $1', [req.user.userId]);
+            const playerLevel = playerResult.rows[0]?.level || 1;
+            
+            const itemTypes = ['material', 'consumable', 'tool'];
+            const randomType = itemTypes[Math.floor(Math.random() * itemTypes.length)];
+            
+            const aiResult = await ollamaService.generateItem(locationDescription, playerLevel, randomType);
+            
+            if (aiResult.success) {
+              // Insert the item template
+              const insertResult = await db.query(`
+                INSERT INTO items (name, description, type, category, rarity, properties, stackable, max_stack, weight, value, requirements, effects, generated_by_ai) 
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *
+              `, [
+                aiResult.item.name,
+                aiResult.item.description,
+                aiResult.item.type,
+                aiResult.item.category || aiResult.item.type,
+                aiResult.item.rarity || 'common',
+                JSON.stringify(aiResult.item.properties || {}),
+                aiResult.item.stackable || false,
+                aiResult.item.max_stack || 1,
+                aiResult.item.weight || 1,
+                aiResult.item.value || 1,
+                JSON.stringify(aiResult.item.requirements || {}),
+                JSON.stringify(aiResult.item.effects || []),
+                true
+              ]);
+              
+              const newItem = insertResult.rows[0];
+              
+              // Create item instance in the current location
+              await db.query(`
+                INSERT INTO item_instances (item_id, quantity, location_id, condition_durability)
+                VALUES ($1, $2, $3, $4)
+              `, [
+                newItem.id,
+                1,
+                location.current_location_id,
+                newItem.properties?.max_durability || null
+              ]);
+              
+              // Log the generation
+              await db.query(
+                'INSERT INTO ai_generations (content_type, content_id, prompt_used, tokens_used) VALUES ($1, $2, $3, $4)',
+                ['item', newItem.id, 'Search found item', aiResult.tokens || 0]
+              );
+              
+              response = `You found something while searching: ${newItem.name}! It appears on the ground here.`;
+            } else {
+              response = 'You found something interesting, but it crumbles to dust as you touch it.';
+            }
+          } catch (error) {
+            console.error('Search item generation error:', error);
+            response = 'You found something, but it slips away before you can grab it.';
+          }
+        }
+        break;
+
+      default:
+        return res.status(400).json({ error: 'Unknown action' });
+    }
+
+    // Log the action
+    await db.query(
+      'INSERT INTO game_events (player_id, event_type, event_data, location_id) VALUES ((SELECT id FROM players WHERE user_id = $1), $2, $3, $4)',
+      [req.user.userId, 'action', JSON.stringify({ action, response }), location.current_location_id]
+    );
+
+    res.json({ success: true, message: response });
+  } catch (error) {
+    console.error('Action error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.get('/inventory', authenticateToken, async (req, res) => {
+  try {
+    const result = await db.query(`
+      SELECT 
+        ii.id as instance_id,
+        ii.quantity, 
+        ii.equipped, 
+        ii.equipment_slot,
+        ii.condition_durability,
+        ii.custom_properties,
+        i.*
+      FROM item_instances ii
+      JOIN items i ON ii.item_id = i.id
+      WHERE ii.owner_player_id = (SELECT id FROM players WHERE user_id = $1)
+      ORDER BY i.type, i.name
+    `, [req.user.userId]);
+
+    // Format for frontend compatibility
+    const inventory = result.rows.map(row => ({
+      id: row.id, // item template ID
+      instance_id: row.instance_id, // unique instance ID
+      name: row.name,
+      description: row.description,
+      type: row.type,
+      category: row.category,
+      rarity: row.rarity,
+      properties: row.properties,
+      stackable: row.stackable,
+      max_stack: row.max_stack,
+      weight: row.weight,
+      value: row.value,
+      requirements: row.requirements,
+      effects: row.effects,
+      generated_by_ai: row.generated_by_ai,
+      quantity: row.quantity,
+      equipped: row.equipped || false,
+      slot: row.equipment_slot,
+      condition_durability: row.condition_durability,
+      custom_properties: row.custom_properties || {}
+    }));
+
+    res.json({ inventory });
+  } catch (error) {
+    console.error('Get inventory error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/generate/item', authenticateToken, async (req, res) => {
+  try {
+    const { itemType = 'random' } = req.body;
+    
+    // Get player's current location and level for context
+    const playerResult = await db.query(`
+      SELECT p.level, p.current_location_id, l.name as location_name, l.description
+      FROM players p 
+      JOIN locations l ON p.current_location_id = l.id 
+      WHERE p.user_id = $1
+    `, [req.user.userId]);
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const player = playerResult.rows[0];
+    const locationDescription = `${player.location_name}: ${player.description}`;
+
+    const aiResult = await ollamaService.generateItem(locationDescription, player.level, itemType);
+    
+    if (!aiResult.success) {
+      return res.status(500).json({ error: 'Failed to generate item', details: aiResult.error });
+    }
+
+    const item = aiResult.item;
+    
+    // Insert the generated item
+    const insertResult = await db.query(`
+      INSERT INTO items (name, description, type, category, rarity, properties, stackable, max_stack, weight, value, requirements, effects, generated_by_ai) 
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *
+    `, [
+      item.name,
+      item.description,
+      item.type,
+      item.category || item.type,
+      item.rarity || 'common',
+      JSON.stringify(item.properties || {}),
+      item.stackable || false,
+      item.max_stack || 1,
+      item.weight || 1,
+      item.value || 1,
+      JSON.stringify(item.requirements || {}),
+      JSON.stringify(item.effects || []),
+      true
+    ]);
+
+    // Log the generation
+    await db.query(
+      'INSERT INTO ai_generations (content_type, content_id, prompt_used, tokens_used) VALUES ($1, $2, $3, $4)',
+      ['item', insertResult.rows[0].id, 'Item generation', aiResult.tokens || 0]
+    );
+
+    res.json({
+      success: true,
+      item: insertResult.rows[0]
+    });
+  } catch (error) {
+    console.error('Generate item error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/item/pickup', authenticateToken, async (req, res) => {
+  try {
+    const { objectId } = req.body;
+    
+    if (!objectId) {
+      return res.status(400).json({ error: 'Object ID is required' });
+    }
+
+    // Get player info and current location
+    const playerResult = await db.query('SELECT id, current_location_id FROM players WHERE user_id = $1', [req.user.userId]);
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    const { id: playerId, current_location_id: playerLocationId } = playerResult.rows[0];
+
+    // Get the item instance and verify it's in the same location as the player
+    const instanceResult = await db.query(`
+      SELECT ii.*, i.name, i.stackable, i.max_stack
+      FROM item_instances ii
+      JOIN items i ON ii.item_id = i.id
+      WHERE ii.id = $1 AND ii.location_id = $2
+    `, [objectId, playerLocationId]);
+
+    if (instanceResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Item not found in this location' });
+    }
+
+    const instance = instanceResult.rows[0];
+    
+    // Check if player already has this item type and can stack
+    if (instance.stackable) {
+      const existingResult = await db.query(
+        'SELECT ii.* FROM item_instances ii WHERE ii.owner_player_id = $1 AND ii.item_id = $2 AND ii.quantity < $3',
+        [playerId, instance.item_id, instance.max_stack]
+      );
+
+      if (existingResult.rows.length > 0) {
+        const existing = existingResult.rows[0];
+        const newQuantity = Math.min(existing.quantity + instance.quantity, instance.max_stack);
+        const leftover = (existing.quantity + instance.quantity) - newQuantity;
+        
+        // Update existing stack
+        await db.query(
+          'UPDATE item_instances SET quantity = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+          [newQuantity, existing.id]
+        );
+        
+        if (leftover > 0) {
+          // Update the ground item with remaining quantity
+          await db.query(
+            'UPDATE item_instances SET quantity = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+            [leftover, objectId]
+          );
+          res.json({ success: true, message: `${instance.name} partially added to existing stack (${leftover} remaining on ground)` });
+        } else {
+          // Remove the ground item completely
+          await db.query('DELETE FROM item_instances WHERE id = $1', [objectId]);
+          res.json({ success: true, message: `${instance.name} added to existing stack` });
+        }
+        return;
+      }
+    }
+
+    // Move the item instance to player inventory
+    await db.query(
+      'UPDATE item_instances SET location_id = NULL, owner_player_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+      [playerId, objectId]
+    );
+    
+    res.json({ success: true, message: `${instance.name} added to inventory` });
+
+  } catch (error) {
+    console.error('Pickup item error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/item/equip', authenticateToken, async (req, res) => {
+  try {
+    const { itemId, slot } = req.body;
+    
+    const playerResult = await db.query('SELECT id FROM players WHERE user_id = $1', [req.user.userId]);
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    const playerId = playerResult.rows[0].id;
+
+    // Unequip any item currently in this slot
+    await db.query(
+      'UPDATE player_inventory SET equipped = FALSE, equipment_slot = NULL WHERE player_id = $1 AND equipment_slot = $2',
+      [playerId, slot]
+    );
+
+    // Equip the new item
+    await db.query(
+      'UPDATE player_inventory SET equipped = TRUE, equipment_slot = $3 WHERE player_id = $1 AND item_id = $2',
+      [playerId, itemId, slot]
+    );
+
+    res.json({ success: true, message: 'Item equipped' });
+  } catch (error) {
+    console.error('Equip item error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/item/use', authenticateToken, async (req, res) => {
+  try {
+    const { itemId } = req.body;
+    
+    const playerResult = await db.query('SELECT id FROM players WHERE user_id = $1', [req.user.userId]);
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    const playerId = playerResult.rows[0].id;
+
+    // Get item details
+    const itemResult = await db.query(`
+      SELECT i.*, pi.quantity 
+      FROM items i 
+      JOIN player_inventory pi ON i.id = pi.item_id 
+      WHERE pi.player_id = $1 AND i.id = $2
+    `, [playerId, itemId]);
+
+    if (itemResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Item not found in inventory' });
+    }
+
+    const item = itemResult.rows[0];
+
+    // Apply item effects (simplified)
+    if (item.effects && item.effects.length > 0) {
+      for (const effect of item.effects) {
+        if (effect.type === 'heal') {
+          await db.query(
+            'UPDATE players SET health = LEAST(health + $2, max_health) WHERE id = $1',
+            [playerId, effect.value]
+          );
+        }
+      }
+    }
+
+    // Consume the item if it's consumable
+    if (item.type === 'consumable') {
+      if (item.quantity > 1) {
+        await db.query(
+          'UPDATE player_inventory SET quantity = quantity - 1 WHERE player_id = $1 AND item_id = $2',
+          [playerId, itemId]
+        );
+      } else {
+        await db.query(
+          'DELETE FROM player_inventory WHERE player_id = $1 AND item_id = $2',
+          [playerId, itemId]
+        );
+      }
+    }
+
+    res.json({ 
+      success: true, 
+      message: `Used ${item.name}`,
+      effects: item.effects || []
+    });
+  } catch (error) {
+    console.error('Use item error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.get('/ollama/status', authenticateToken, async (req, res) => {
+  try {
+    const status = await ollamaService.checkConnection();
+    res.json(status);
+  } catch (error) {
+    console.error('Ollama status error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Container System Endpoints
+
+// Move item between containers
+router.post('/container/move-item', authenticateToken, async (req, res) => {
+  try {
+    const { itemInstanceId, containerType, containerId } = req.body;
+    
+    // Get player ID
+    const playerResult = await db.query(
+      'SELECT id FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+    
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    
+    const playerId = playerResult.rows[0].id;
+    
+    const result = await containerManager.moveItem(
+      itemInstanceId, 
+      containerType, 
+      containerId, 
+      playerId
+    );
+    
+    res.json(result);
+  } catch (error) {
+    console.error('Move item error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Get contents of a container recursively
+router.get('/container/:containerType/:containerId/contents', authenticateToken, async (req, res) => {
+  try {
+    const { containerType, containerId } = req.params;
+    const maxDepth = parseInt(req.query.depth) || 10;
+    
+    // Get player ID for access checks
+    const playerResult = await db.query(
+      'SELECT id FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+    
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    
+    const playerId = playerResult.rows[0].id;
+    
+    // Check if player can access this container
+    const canAccess = await containerManager.playerCanAccessContainer(
+      playerId, 
+      containerType, 
+      parseInt(containerId)
+    );
+    
+    if (!canAccess) {
+      return res.status(403).json({ error: 'Cannot access this container' });
+    }
+    
+    const result = await containerManager.getContainerContents(
+      containerType, 
+      parseInt(containerId), 
+      maxDepth
+    );
+    
+    res.json(result);
+  } catch (error) {
+    console.error('Get container contents error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Create a new container item (chest, bag, etc.)
+router.post('/container/create', authenticateToken, async (req, res) => {
+  try {
+    const { name, description, containerType, capacity, weightLimit, category } = req.body;
+    
+    // Get player ID
+    const playerResult = await db.query(
+      'SELECT id FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+    
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    
+    const playerId = playerResult.rows[0].id;
+    
+    const itemData = {
+      name: name || 'Storage Container',
+      description: description || 'A container for storing items.',
+      type: 'container',
+      category: category || 'storage',
+      rarity: 'common',
+      container_capacity: capacity || 10,
+      container_weight_limit: weightLimit || 100,
+      container_type: containerType || 'chest',
+      weight: 5,
+      value: 20,
+      properties: {
+        durability: 100,
+        max_durability: 100
+      }
+    };
+    
+    const result = await containerManager.createContainerItem(itemData, playerId);
+    
+    res.json(result);
+  } catch (error) {
+    console.error('Create container error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Generate AI container with items
+router.post('/container/generate', authenticateToken, async (req, res) => {
+  try {
+    const { containerType = 'chest', theme = 'dungeon' } = req.body;
+    
+    // Get player info
+    const playerResult = await db.query(
+      'SELECT id, level FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+    
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+    
+    const { id: playerId, level: playerLevel } = playerResult.rows[0];
+    
+    // Generate container using AI
+    const aiResult = await ollamaService.generateContainer(
+      containerType,
+      theme,
+      playerLevel
+    );
+    
+    if (!aiResult.success) {
+      return res.status(500).json({ error: 'Failed to generate container' });
+    }
+    
+    const containerData = aiResult.container;
+    
+    // Create the container
+    const result = await containerManager.createContainerItem(containerData, playerId);
+    
+    if (!result.success) {
+      return res.json(result);
+    }
+    
+    // Generate some items to put in the container
+    if (containerData.items && containerData.items.length > 0) {
+      for (const itemData of containerData.items) {
+        try {
+          // Create the item
+          const itemResult = await db.query(
+            `INSERT INTO items (name, description, type, category, rarity, properties, weight, value)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+            [
+              itemData.name,
+              itemData.description,
+              itemData.type,
+              itemData.category,
+              itemData.rarity || 'common',
+              JSON.stringify(itemData.properties || {}),
+              itemData.weight || 1,
+              itemData.value || 1
+            ]
+          );
+          
+          // Create item instance inside the container
+          await db.query(
+            `INSERT INTO item_instances (item_id, quantity, container_item_id)
+             VALUES ($1, $2, $3)`,
+            [
+              itemResult.rows[0].id,
+              itemData.quantity || 1,
+              result.instance.id
+            ]
+          );
+        } catch (itemError) {
+          console.error('Error adding item to container:', itemError);
+        }
+      }
+    }
+    
+    res.json({ 
+      success: true, 
+      container: result,
+      message: `Generated ${containerData.name} with ${containerData.items?.length || 0} items`
+    });
+  } catch (error) {
+    console.error('Generate container error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+module.exports = router;
