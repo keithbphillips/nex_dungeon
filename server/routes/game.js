@@ -481,7 +481,60 @@ router.post('/action', authenticateToken, async (req, res) => {
         break;
 
       default:
-        return res.status(400).json({ error: 'Unknown action' });
+        // Use AI to process unknown actions
+        try {
+          const locationDescription = `${location.location_name}: ${location.description}`;
+          
+          // Get NPCs and objects in location for context
+          const npcsResult = await db.query('SELECT name, description FROM npcs WHERE location_id = $1', [location.current_location_id]);
+          const objectsResult = await db.query('SELECT name, description FROM game_objects WHERE location_id = $1', [location.current_location_id]);
+          const itemsResult = await db.query(`
+            SELECT i.name, i.description FROM item_instances ii 
+            JOIN items i ON ii.item_id = i.id 
+            WHERE ii.location_id = $1
+          `, [location.current_location_id]);
+          
+          let contextInfo = `Location: ${locationDescription}`;
+          if (npcsResult.rows.length > 0) {
+            contextInfo += `\nNPCs present: ${npcsResult.rows.map(npc => `${npc.name} - ${npc.description}`).join(', ')}`;
+          }
+          if (objectsResult.rows.length > 0) {
+            contextInfo += `\nObjects present: ${objectsResult.rows.map(obj => `${obj.name} - ${obj.description}`).join(', ')}`;
+          }
+          if (itemsResult.rows.length > 0) {
+            contextInfo += `\nItems present: ${itemsResult.rows.map(item => `${item.name} - ${item.description}`).join(', ')}`;
+          }
+          
+          const aiPrompt = `You are a dungeon master for a fantasy adventure game. A player has entered the command: "${action}"
+          
+Current game context:
+${contextInfo}
+
+Please respond as if you are describing what happens when the player attempts this action. Be creative, descriptive, and engaging. Consider:
+- If the action is impossible or doesn't make sense, explain why in a helpful way
+- If the action is examining something, describe it in detail
+- If the action involves interacting with NPCs or objects, describe the interaction
+- Keep responses to 2-3 sentences maximum
+- Write in second person ("You...")
+- Stay in character as a dungeon master
+
+Response:`;
+
+          const aiResult = await ollamaService.generateContent(aiPrompt, 'action_response');
+          
+          if (aiResult.success && aiResult.content) {
+            response = aiResult.content.trim();
+            // Remove quotes if the AI wrapped the response in them
+            if (response.startsWith('"') && response.endsWith('"')) {
+              response = response.slice(1, -1);
+            }
+          } else {
+            response = "You attempt the action, but nothing significant happens.";
+          }
+        } catch (error) {
+          console.error('AI action processing error:', error);
+          response = "You try to do something, but the world seems unresponsive right now.";
+        }
     }
 
     // Log the action

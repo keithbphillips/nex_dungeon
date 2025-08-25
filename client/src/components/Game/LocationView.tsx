@@ -2,9 +2,10 @@ import React, { useState } from 'react';
 import { useGame } from '../../contexts/GameContext';
 
 const LocationView: React.FC = () => {
-  const { currentLocation, npcs, objects, otherPlayers, actionResponse, clearActionResponse, pickupItem, movePlayer, startCombat, currentCombat } = useGame();
+  const { currentLocation, npcs, objects, otherPlayers, actionResponse, clearActionResponse, pickupItem, movePlayer, startCombat, currentCombat, performQuickAction } = useGame();
   const [pickingUp, setPickingUp] = useState<number | null>(null);
   const [attacking, setAttacking] = useState<number | null>(null);
+  const [command, setCommand] = useState('');
 
   // Action responses now stay until manually closed
 
@@ -39,6 +40,52 @@ const LocationView: React.FC = () => {
     } finally {
       setAttacking(null);
     }
+  };
+
+  const handleCommandSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!command.trim()) return;
+
+    const cmd = command.trim().toLowerCase();
+    
+    // Handle movement commands
+    if (['north', 'south', 'east', 'west', 'n', 's', 'e', 'w'].includes(cmd)) {
+      const direction = cmd.length === 1 ? 
+        { 'n': 'north', 's': 'south', 'e': 'east', 'w': 'west' }[cmd] || cmd : cmd;
+      handleMove(direction);
+    }
+    // Handle pickup commands with specific object matching
+    else if (cmd.startsWith('get ') || cmd.startsWith('take ') || cmd.startsWith('pickup ')) {
+      const target = cmd.replace(/^(get |take |pickup )/, '');
+      const obj = objects.find(o => o.name.toLowerCase().includes(target));
+      if (obj && obj.type === 'item' && obj.properties?.can_pickup) {
+        handlePickupItem(obj.id);
+        setCommand('');
+        return;
+      } else {
+        // Let AI handle it if object not found or not pickupable
+        await performQuickAction(command.trim());
+      }
+    }
+    // Handle attack commands with specific NPC matching
+    else if (cmd.startsWith('attack ') || cmd.startsWith('fight ')) {
+      const target = cmd.replace(/^(attack |fight )/, '');
+      const npc = npcs.find(n => n.name.toLowerCase().includes(target));
+      if (npc && npc.stats?.hostile) {
+        handleAttackNPC(npc.id);
+        setCommand('');
+        return;
+      } else {
+        // Let AI handle it if NPC not found or not hostile
+        await performQuickAction(command.trim());
+      }
+    }
+    // For all other commands, send the original command (preserving case and spacing) to AI
+    else {
+      await performQuickAction(command.trim());
+    }
+    
+    setCommand('');
   };
 
   if (!currentLocation) {
@@ -203,6 +250,33 @@ const LocationView: React.FC = () => {
             <span className="no-exits">No visible exits</span>
           )}
         </div>
+      </div>
+
+      <div className="command-interface">
+        <form onSubmit={handleCommandSubmit} className="command-form">
+          <div className="command-input-container">
+            <input
+              type="text"
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              placeholder="Enter command (e.g., 'look', 'north', 'get sword', 'attack goblin')..."
+              className="command-input"
+              disabled={currentCombat !== null}
+            />
+            <button 
+              type="submit" 
+              disabled={!command.trim() || currentCombat !== null}
+              className="command-btn"
+            >
+              Execute
+            </button>
+          </div>
+          {currentCombat && (
+            <div className="command-disabled-notice">
+              Command input disabled during combat. Use combat buttons above.
+            </div>
+          )}
+        </form>
       </div>
     </div>
   );
