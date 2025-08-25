@@ -6,9 +6,10 @@ import ChatPanel from './ChatPanel';
 import PlayerInfo from './PlayerInfo';
 import GameActions from './GameActions';
 import InventoryModal from './InventoryModal';
+import CombatInterface from './CombatInterface';
 
 const GameInterface: React.FC = () => {
-  const { loadLocation, currentLocation, loading, error, inventory, loadInventory } = useGame();
+  const { loadLocation, currentLocation, loading, error, inventory, loadInventory, currentCombat } = useGame();
   const { player, logout } = useAuth();
   const [inventoryOpen, setInventoryOpen] = useState(false);
 
@@ -55,6 +56,7 @@ const GameInterface: React.FC = () => {
       <div className="game-content">
         <div className="left-panel">
           <PlayerInfo />
+          {currentCombat && <CombatInterface />}
           <GameActions onOpenInventory={() => setInventoryOpen(true)} />
         </div>
 

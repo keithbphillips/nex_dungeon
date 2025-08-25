@@ -270,3 +270,57 @@ export interface GenerateContainerRequest {
   containerType?: string;
   theme?: string;
 }
+
+// Combat System Types
+
+export interface CombatSession {
+  id: number;
+  player_id: number;
+  npc_id: number;
+  player_health: number;
+  npc_health: number;
+  turn_order: string[];
+  current_turn: 'player' | 'npc';
+  status: 'active' | 'completed' | 'fled';
+  winner?: 'player' | 'npc' | null;
+  combat_log: CombatLogEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CombatLogEntry {
+  actor: string;
+  action: 'attack' | 'defend' | 'use_item' | 'gained_experience';
+  target?: string;
+  damage?: number;
+  defenseBlocked?: number;
+  result?: 'killed' | 'damaged' | 'healed' | 'missed';
+  value?: number; // For experience gained, item effects, etc.
+}
+
+export interface CombatAction {
+  type: 'attack' | 'defend' | 'use_item' | 'flee';
+  itemId?: number; // For use_item actions
+}
+
+export interface CombatResult {
+  success: boolean;
+  combatSession: CombatSession;
+  combatLog: CombatLogEntry[];
+  combatEnded: boolean;
+}
+
+export interface CombatParticipant {
+  id: number;
+  name: string;
+  health: number;
+  maxHealth?: number;
+  level?: number;
+  stats?: PlayerStats | NPCStats;
+}
+
+export interface NPCStats {
+  health: number;
+  level: number;
+  hostile?: boolean;
+}

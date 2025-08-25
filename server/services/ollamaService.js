@@ -97,13 +97,13 @@ class OllamaService {
       },
       "stats": {
         "health": 50,
-        "level": 1,
-        "hostile": false
+        "level": ${Math.max(1, playerLevel + Math.floor(Math.random() * 3) - 1)},
+        "hostile": ${Math.random() < 0.4 ? 'true' : 'false'}
       },
       "inventory": ["items they might have"]
     }
     
-    Make the NPC interesting and fitting for the location. Only respond with valid JSON.`;
+    Make the NPC interesting and fitting for the location. If hostile=true, make them a monster, bandit, or dangerous creature appropriate for combat. If hostile=false, make them friendly, neutral, or a potential ally/merchant. Adjust their health based on their level (level * 25 + 25). Only respond with valid JSON.`;
 
     const result = await this.generateContent(prompt, 'npc');
     

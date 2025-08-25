@@ -988,4 +988,107 @@ router.post('/container/generate', authenticateToken, async (req, res) => {
   }
 });
 
+// Combat System Routes
+const combatService = require('../services/combatService');
+
+// Start combat with an NPC
+router.post('/combat/start', auth, async (req, res) => {
+  try {
+    const { npcId } = req.body;
+    
+    if (!npcId) {
+      return res.status(400).json({ error: 'NPC ID is required' });
+    }
+    
+    // Check if player already has an active combat session
+    const existingSession = await combatService.getActiveCombatSession(req.user.playerId);
+    if (existingSession) {
+      return res.status(400).json({ error: 'You are already in combat' });
+    }
+    
+    const result = await combatService.startCombat(req.user.playerId, npcId);
+    
+    // Broadcast combat start to other players in the location
+    req.app.get('io').to(`location_${req.player.current_location_id}`).emit('combatStarted', {
+      playerId: req.user.playerId,
+      playerName: req.player.name,
+      npcId: npcId,
+      npcName: result.npc.name
+    });
+    
+    res.json(result);
+  } catch (error) {
+    console.error('Start combat error:', error);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Execute a combat action
+router.post('/combat/action', auth, async (req, res) => {
+  try {
+    const { combatSessionId, action } = req.body;
+    
+    if (!combatSessionId || !action) {
+      return res.status(400).json({ error: 'Combat session ID and action are required' });
+    }
+    
+    const result = await combatService.executeCombatAction(combatSessionId, req.user.playerId, action);
+    
+    // Broadcast combat action to other players in the location
+    req.app.get('io').to(`location_${req.player.current_location_id}`).emit('combatAction', {
+      playerId: req.user.playerId,
+      playerName: req.player.name,
+      combatLog: result.combatLog,
+      combatEnded: result.combatEnded
+    });
+    
+    res.json(result);
+  } catch (error) {
+    console.error('Combat action error:', error);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// Get current combat session
+router.get('/combat/current', auth, async (req, res) => {
+  try {
+    const session = await combatService.getActiveCombatSession(req.user.playerId);
+    res.json({ session });
+  } catch (error) {
+    console.error('Get combat session error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Flee from combat
+router.post('/combat/flee', auth, async (req, res) => {
+  try {
+    const { combatSessionId } = req.body;
+    
+    if (!combatSessionId) {
+      return res.status(400).json({ error: 'Combat session ID is required' });
+    }
+    
+    // Update combat session status to 'fled'
+    await db.query(
+      'UPDATE combat_sessions SET status = $1, winner = $2 WHERE id = $3 AND player_id = $4',
+      ['fled', 'npc', combatSessionId, req.user.playerId]
+    );
+    
+    // Broadcast flee to other players
+    req.app.get('io').to(`location_${req.player.current_location_id}`).emit('combatFled', {
+      playerId: req.user.playerId,
+      playerName: req.player.name
+    });
+    
+    res.json({ 
+      success: true, 
+      message: 'You successfully fled from combat!' 
+    });
+  } catch (error) {
+    console.error('Flee combat error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 module.exports = router;

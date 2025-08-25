@@ -150,6 +150,27 @@ export const gameAPI = {
     });
     return response.data;
   },
+
+  // Combat System
+  startCombat: async (npcId: number) => {
+    const response = await api.post('/game/combat/start', { npcId });
+    return response.data;
+  },
+
+  executeCombatAction: async (combatSessionId: number, action: any) => {
+    const response = await api.post('/game/combat/action', { combatSessionId, action });
+    return response.data;
+  },
+
+  getCurrentCombat: async () => {
+    const response = await api.get('/game/combat/current');
+    return response.data;
+  },
+
+  fleeCombat: async (combatSessionId: number) => {
+    const response = await api.post('/game/combat/flee', { combatSessionId });
+    return response.data;
+  },
 };
 
 export default api;

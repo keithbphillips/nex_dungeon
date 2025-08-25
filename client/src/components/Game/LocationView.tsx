@@ -2,8 +2,9 @@ import React, { useState } from 'react';
 import { useGame } from '../../contexts/GameContext';
 
 const LocationView: React.FC = () => {
-  const { currentLocation, npcs, objects, otherPlayers, actionResponse, clearActionResponse, pickupItem, movePlayer } = useGame();
+  const { currentLocation, npcs, objects, otherPlayers, actionResponse, clearActionResponse, pickupItem, movePlayer, startCombat, currentCombat } = useGame();
   const [pickingUp, setPickingUp] = useState<number | null>(null);
+  const [attacking, setAttacking] = useState<number | null>(null);
 
   // Action responses now stay until manually closed
 
@@ -22,6 +23,21 @@ const LocationView: React.FC = () => {
     const success = await movePlayer(direction);
     if (!success) {
       // Error handling is now done through the centralized action response system
+    }
+  };
+
+  const handleAttackNPC = async (npcId: number) => {
+    if (currentCombat) {
+      return; // Already in combat
+    }
+    
+    setAttacking(npcId);
+    try {
+      await startCombat(npcId);
+    } catch (error) {
+      console.error('Failed to start combat:', error);
+    } finally {
+      setAttacking(null);
     }
   };
 
@@ -90,14 +106,32 @@ const LocationView: React.FC = () => {
           <div className="npcs">
             <h4>Characters:</h4>
             <ul className="npcs-list">
-              {npcs.map((npc) => (
-                <li key={npc.id} className="npc-item">
-                  <div className="npc-info">
-                    <span className="npc-name">{npc.name}</span>
-                    <p className="npc-description">{npc.description}</p>
-                  </div>
-                </li>
-              ))}
+              {npcs.map((npc) => {
+                const isHostile = npc.stats && npc.stats.hostile;
+                const canAttack = isHostile && !currentCombat;
+                
+                return (
+                  <li key={npc.id} className={`npc-item ${isHostile ? 'hostile' : 'peaceful'}`}>
+                    <div className="npc-info">
+                      <div className="npc-header">
+                        <span className="npc-name">{npc.name}</span>
+                        {isHostile && <span className="hostile-indicator">⚔️</span>}
+                        <span className="npc-level">Level {npc.stats?.level || 1}</span>
+                      </div>
+                      <p className="npc-description">{npc.description}</p>
+                      {canAttack && (
+                        <button
+                          onClick={() => handleAttackNPC(npc.id)}
+                          disabled={attacking === npc.id}
+                          className="attack-npc-btn"
+                        >
+                          {attacking === npc.id ? 'Starting Combat...' : '⚔️ Attack'}
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}

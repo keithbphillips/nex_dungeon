@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useReducer, useEffect, useCallback } from 'react';
-import { GameState, Location, NPC, GameObject, Player, GameMessage, InventoryItem } from '../types';
+import { GameState, Location, NPC, GameObject, Player, GameMessage, InventoryItem, CombatSession, CombatAction, CombatLogEntry } from '../types';
 import { gameAPI } from '../services/api';
 import socketService from '../services/socket';
 import { useAuth } from './AuthContext';
@@ -23,6 +23,12 @@ interface GameContextType extends GameState {
   // Action responses
   actionResponse: string | null;
   clearActionResponse: () => void;
+  // Combat system
+  currentCombat: CombatSession | null;
+  startCombat: (npcId: number) => Promise<CombatSession | null>;
+  executeCombatAction: (action: CombatAction) => Promise<boolean>;
+  fleeCombat: () => Promise<boolean>;
+  loadCurrentCombat: () => Promise<void>;
   loading: boolean;
   error: string | null;
 }
@@ -45,7 +51,9 @@ type GameAction =
   | { type: 'REMOVE_INVENTORY_ITEM'; payload: number }
   | { type: 'UPDATE_INVENTORY_ITEM'; payload: { id: number; updates: Partial<InventoryItem> } }
   | { type: 'SET_ACTION_RESPONSE'; payload: string | null }
-  | { type: 'CLEAR_ACTION_RESPONSE' };
+  | { type: 'CLEAR_ACTION_RESPONSE' }
+  | { type: 'SET_CURRENT_COMBAT'; payload: CombatSession | null }
+  | { type: 'UPDATE_COMBAT_SESSION'; payload: Partial<CombatSession> };
 
 let messageCounter = 0;
 
@@ -53,7 +61,7 @@ const generateMessageId = () => {
   return Date.now() + (messageCounter++);
 };
 
-const initialState: GameState & { loading: boolean; error: string | null; inventory: InventoryItem[]; actionResponse: string | null } = {
+const initialState: GameState & { loading: boolean; error: string | null; inventory: InventoryItem[]; actionResponse: string | null; currentCombat: CombatSession | null } = {
   currentLocation: null,
   npcs: [],
   objects: [],
@@ -64,6 +72,7 @@ const initialState: GameState & { loading: boolean; error: string | null; invent
   loading: false,
   error: null,
   actionResponse: null,
+  currentCombat: null,
 };
 
 const gameReducer = (state: typeof initialState, action: GameAction): typeof initialState => {
@@ -144,6 +153,15 @@ const gameReducer = (state: typeof initialState, action: GameAction): typeof ini
       return { ...state, actionResponse: action.payload };
     case 'CLEAR_ACTION_RESPONSE':
       return { ...state, actionResponse: null };
+    case 'SET_CURRENT_COMBAT':
+      return { ...state, currentCombat: action.payload };
+    case 'UPDATE_COMBAT_SESSION':
+      return { 
+        ...state, 
+        currentCombat: state.currentCombat 
+          ? { ...state.currentCombat, ...action.payload }
+          : null 
+      };
     default:
       return state;
   }
@@ -388,6 +406,97 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     dispatch({ type: 'CLEAR_ACTION_RESPONSE' });
   };
 
+  // Combat methods
+  const loadCurrentCombat = useCallback(async () => {
+    if (!isAuthenticated) return;
+    
+    try {
+      const result = await gameAPI.getCurrentCombat();
+      dispatch({ type: 'SET_CURRENT_COMBAT', payload: result.session });
+    } catch (error) {
+      console.error('Failed to load current combat:', error);
+    }
+  }, [isAuthenticated]);
+
+  const startCombat = async (npcId: number): Promise<CombatSession | null> => {
+    try {
+      const result = await gameAPI.startCombat(npcId);
+      dispatch({ type: 'SET_CURRENT_COMBAT', payload: result.combatSession });
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: `Combat started with ${result.npc.name}! Your turn to attack.` });
+      return result.combatSession;
+    } catch (error: any) {
+      const errorMessage = error?.response?.data?.error || 'Failed to start combat';
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: errorMessage });
+      console.error('Start combat error:', error);
+      return null;
+    }
+  };
+
+  const executeCombatAction = async (action: CombatAction): Promise<boolean> => {
+    if (!state.currentCombat) {
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: 'No active combat session' });
+      return false;
+    }
+
+    try {
+      const result = await gameAPI.executeCombatAction(state.currentCombat.id, action);
+      
+      // Update combat session
+      dispatch({ type: 'UPDATE_COMBAT_SESSION', payload: result.combatSession });
+      
+      // Generate combat log message for action response
+      let logMessage = '';
+      if (result.combatLog && result.combatLog.length > 0) {
+        logMessage = result.combatLog.map((entry: CombatLogEntry) => {
+          if (entry.action === 'attack') {
+            return `${entry.actor} attacks ${entry.target} for ${entry.damage} damage${entry.defenseBlocked ? ` (${entry.defenseBlocked} blocked)` : ''}`;
+          } else if (entry.action === 'gained_experience') {
+            return `${entry.actor} gained ${entry.value} experience!`;
+          }
+          return `${entry.actor} performs ${entry.action}`;
+        }).join('\n');
+      }
+      
+      if (result.combatEnded) {
+        dispatch({ type: 'SET_CURRENT_COMBAT', payload: null });
+        if (result.combatSession.winner === 'player') {
+          logMessage += '\n🎉 Victory! You have defeated your opponent!';
+        } else if (result.combatSession.winner === 'npc') {
+          logMessage += '\n💀 Defeat! You have been defeated...';
+        }
+        // Reload location to refresh NPC list and player health
+        loadLocation();
+      }
+      
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: logMessage || 'Combat action executed' });
+      return true;
+    } catch (error: any) {
+      const errorMessage = error?.response?.data?.error || 'Failed to execute combat action';
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: errorMessage });
+      console.error('Combat action error:', error);
+      return false;
+    }
+  };
+
+  const fleeCombat = async (): Promise<boolean> => {
+    if (!state.currentCombat) {
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: 'No active combat session' });
+      return false;
+    }
+
+    try {
+      const result = await gameAPI.fleeCombat(state.currentCombat.id);
+      dispatch({ type: 'SET_CURRENT_COMBAT', payload: null });
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: result.message || 'You fled from combat!' });
+      return true;
+    } catch (error: any) {
+      const errorMessage = error?.response?.data?.error || 'Failed to flee from combat';
+      dispatch({ type: 'SET_ACTION_RESPONSE', payload: errorMessage });
+      console.error('Flee combat error:', error);
+      return false;
+    }
+  };
+
   useEffect(() => {
     if (isAuthenticated && token) {
       const setupSocketListeners = () => {
@@ -455,6 +564,11 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         equipItem,
         performQuickAction,
         clearActionResponse,
+        currentCombat: state.currentCombat,
+        startCombat,
+        executeCombatAction,
+        fleeCombat,
+        loadCurrentCombat,
       }}
     >
       {children}
