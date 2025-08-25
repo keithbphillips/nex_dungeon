@@ -1045,7 +1045,7 @@ router.post('/container/generate', authenticateToken, async (req, res) => {
 const combatService = require('../services/combatService');
 
 // Start combat with an NPC
-router.post('/combat/start', auth, async (req, res) => {
+router.post('/combat/start', authenticateToken, async (req, res) => {
   try {
     const { npcId } = req.body;
     
@@ -1077,7 +1077,7 @@ router.post('/combat/start', auth, async (req, res) => {
 });
 
 // Execute a combat action
-router.post('/combat/action', auth, async (req, res) => {
+router.post('/combat/action', authenticateToken, async (req, res) => {
   try {
     const { combatSessionId, action } = req.body;
     
@@ -1103,7 +1103,7 @@ router.post('/combat/action', auth, async (req, res) => {
 });
 
 // Get current combat session
-router.get('/combat/current', auth, async (req, res) => {
+router.get('/combat/current', authenticateToken, async (req, res) => {
   try {
     const session = await combatService.getActiveCombatSession(req.user.playerId);
     res.json({ session });
@@ -1114,7 +1114,7 @@ router.get('/combat/current', auth, async (req, res) => {
 });
 
 // Flee from combat
-router.post('/combat/flee', auth, async (req, res) => {
+router.post('/combat/flee', authenticateToken, async (req, res) => {
   try {
     const { combatSessionId } = req.body;
     
