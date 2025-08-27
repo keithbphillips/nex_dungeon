@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { InventoryItem, ItemType, ItemRarity } from '../../types';
 import { gameAPI } from '../../services/api';
+import ItemTooltip from './ItemTooltip';
 
 interface InventoryModalProps {
   isOpen: boolean;
@@ -13,6 +14,15 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
   const [selectedItem, setSelectedItem] = useState<InventoryItem | null>(null);
   const [filter, setFilter] = useState<ItemType | 'all'>('all');
   const [generating, setGenerating] = useState(false);
+  const [tooltipItem, setTooltipItem] = useState<InventoryItem | null>(null);
+  const [tooltipPosition, setTooltipPosition] = useState({ x: 0, y: 0 });
+
+  // Load inventory when modal opens if it's empty
+  useEffect(() => {
+    if (isOpen && inventory.length === 0) {
+      onInventoryChange();
+    }
+  }, [isOpen, inventory.length, onInventoryChange]);
 
   if (!isOpen) return null;
 
@@ -34,11 +44,8 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
   const generateItem = async (itemType: string = 'random') => {
     setGenerating(true);
     try {
-      const response = await gameAPI.generateItem(itemType);
+      const response = await gameAPI.generateItem(itemType, true); // true = addToInventory
       if (response.success) {
-        // Items are generated directly into inventory for testing purposes
-        // In real gameplay, they would appear in the room first
-        await gameAPI.pickupItem(response.item.id);
         onInventoryChange();
       }
     } catch (error) {
@@ -56,7 +63,7 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
     if (!selectedItem) return;
     
     try {
-      const response = await gameAPI.useItem(selectedItem.id);
+      const response = await gameAPI.useItem((selectedItem as any).instance_id || selectedItem.id);
       if (response.success) {
         onInventoryChange();
         setSelectedItem(null);
@@ -70,7 +77,7 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
     if (!selectedItem) return;
     
     try {
-      const response = await gameAPI.equipItem(selectedItem.id, slot);
+      const response = await gameAPI.equipItem((selectedItem as any).instance_id || selectedItem.id, slot);
       if (response.success) {
         onInventoryChange();
         setSelectedItem(null);
@@ -114,6 +121,22 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
     return actions;
   };
 
+  const handleMouseEnter = (item: InventoryItem, event: React.MouseEvent) => {
+    setTooltipItem(item);
+    setTooltipPosition({ x: event.clientX, y: event.clientY });
+  };
+
+  const handleMouseLeave = () => {
+    setTooltipItem(null);
+  };
+
+  const getDurabilityColor = (durability: number) => {
+    if (durability >= 75) return '#4caf50'; // Green
+    if (durability >= 50) return '#ff9800'; // Orange
+    if (durability >= 25) return '#f44336'; // Red
+    return '#9e9e9e'; // Grey
+  };
+
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="inventory-modal" onClick={e => e.stopPropagation()}>
@@ -141,29 +164,53 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
 
         <div className="inventory-content">
           <div className="inventory-grid">
-            {filteredInventory.map((item) => (
-              <div
-                key={item.id}
-                className={`inventory-slot ${selectedItem?.id === item.id ? 'selected' : ''} ${item.equipped ? 'equipped' : ''}`}
-                onClick={() => handleItemClick(item)}
-                style={{ borderColor: getRarityColor(item.rarity) }}
-              >
-                <div className="item-icon">
-                  {item.type.charAt(0).toUpperCase()}
-                </div>
-                <div className="item-info">
-                  <div className="item-name" style={{ color: getRarityColor(item.rarity) }}>
-                    {item.name}
+            {filteredInventory.map((item) => {
+              const durability = item.condition_durability || 100;
+              const isUsable = durability > 10;
+              
+              return (
+                <div
+                  key={item.id}
+                  className={`inventory-slot ${selectedItem?.id === item.id ? 'selected' : ''} ${item.equipped ? 'equipped' : ''} ${!isUsable ? 'unusable' : ''}`}
+                  onClick={() => handleItemClick(item)}
+                  onMouseEnter={(e) => handleMouseEnter(item, e)}
+                  onMouseLeave={handleMouseLeave}
+                  style={{ borderColor: getRarityColor(item.rarity) }}
+                >
+                  <div className="item-icon">
+                    {item.type.charAt(0).toUpperCase()}
                   </div>
-                  {item.quantity > 1 && (
-                    <div className="item-quantity">{item.quantity}</div>
-                  )}
-                  {item.equipped && (
-                    <div className="equipped-indicator">E</div>
-                  )}
+                  <div className="item-info">
+                    <div className="item-name" style={{ color: getRarityColor(item.rarity) }}>
+                      {item.name}
+                    </div>
+                    {item.quantity > 1 && (
+                      <div className="item-quantity">{item.quantity}</div>
+                    )}
+                    {item.equipped && (
+                      <div className="equipped-indicator">E</div>
+                    )}
+                    {item.type !== 'consumable' && (
+                      <div 
+                        className="durability-bar"
+                        style={{ backgroundColor: getDurabilityColor(durability) }}
+                      >
+                        <div 
+                          className="durability-fill"
+                          style={{ 
+                            width: `${durability}%`,
+                            backgroundColor: getDurabilityColor(durability)
+                          }}
+                        />
+                      </div>
+                    )}
+                    {!isUsable && item.type !== 'consumable' && (
+                      <div className="broken-overlay">BROKEN</div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {selectedItem && (
@@ -214,6 +261,12 @@ const InventoryModal: React.FC<InventoryModalProps> = ({ isOpen, onClose, invent
             </button>
           </div>
         </div>
+
+        <ItemTooltip 
+          item={tooltipItem!}
+          isVisible={!!tooltipItem}
+          position={tooltipPosition}
+        />
       </div>
     </div>
   );

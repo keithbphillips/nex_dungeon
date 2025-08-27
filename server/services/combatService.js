@@ -1,4 +1,6 @@
 const db = require('../db/connection');
+const experienceService = require('./experienceService');
+const durabilityService = require('./durabilityService');
 
 class CombatService {
   
@@ -288,18 +290,44 @@ class CombatService {
         
         // Award experience if player won
         if (winner === 'player') {
-          const expGained = Math.max(1, npc.stats.level * 10);
-          await db.query(
-            'UPDATE players SET experience = experience + $1 WHERE id = $2',
-            [expGained, session.player_id]
+          const expResult = await experienceService.awardExperience(
+            session.player_id, 
+            experienceService.getExperienceValues().combat.kill_npc(npc.stats.level),
+            'combat_victory'
           );
           
           combatLog.push({
             actor: player.name,
             action: 'gained_experience',
-            value: expGained
+            value: expResult.expGained
           });
+
+          if (expResult.leveledUp) {
+            combatLog.push({
+              actor: player.name,
+              action: 'leveled_up',
+              value: expResult.newLevel,
+              healthIncrease: expResult.healthIncrease
+            });
+          }
         }
+
+        // Apply durability loss to equipment after combat
+        const durabilityResults = await durabilityService.processCombatDurabilityLoss(
+          session.player_id, 
+          'combat_attack'
+        );
+
+        // Add durability messages to combat log
+        durabilityResults.forEach(result => {
+          if (result.isBroken || result.isDestroyed) {
+            combatLog.push({
+              actor: 'System',
+              action: 'item_damaged',
+              message: result.message
+            });
+          }
+        });
       }
       
       return {

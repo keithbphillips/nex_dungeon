@@ -1,11 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useGame } from '../../contexts/GameContext';
 
 const LocationView: React.FC = () => {
-  const { currentLocation, npcs, objects, otherPlayers, actionResponse, clearActionResponse, pickupItem, movePlayer, startCombat, currentCombat, performQuickAction } = useGame();
+  const { currentLocation, npcs, objects, otherPlayers, actionResponse, clearActionResponse, pickupItem, movePlayer, startCombat, currentCombat, performQuickAction, messages, sendChatMessage } = useGame();
   const [pickingUp, setPickingUp] = useState<number | null>(null);
   const [attacking, setAttacking] = useState<number | null>(null);
   const [command, setCommand] = useState('');
+  const scrollAreaRef = useRef<HTMLDivElement>(null);
+
+  // Auto-scroll to bottom when new messages arrive
+  useEffect(() => {
+    if (scrollAreaRef.current) {
+      scrollAreaRef.current.scrollTop = scrollAreaRef.current.scrollHeight;
+    }
+  }, [messages]);
 
   // Action responses now stay until manually closed
 
@@ -47,9 +55,27 @@ const LocationView: React.FC = () => {
     if (!command.trim()) return;
 
     const cmd = command.trim().toLowerCase();
+    const originalCommand = command.trim();
     
+    // Handle chat commands
+    if (cmd.startsWith('say ') || cmd.startsWith('chat ') || cmd.startsWith('"') || cmd.startsWith("'")) {
+      let message = '';
+      if (cmd.startsWith('say ')) {
+        message = originalCommand.substring(4);
+      } else if (cmd.startsWith('chat ')) {
+        message = originalCommand.substring(5);
+      } else if (cmd.startsWith('"') && cmd.endsWith('"')) {
+        message = originalCommand.substring(1, originalCommand.length - 1);
+      } else if (cmd.startsWith("'") && cmd.endsWith("'")) {
+        message = originalCommand.substring(1, originalCommand.length - 1);
+      }
+      
+      if (message.trim()) {
+        sendChatMessage(message.trim());
+      }
+    }
     // Handle movement commands
-    if (['north', 'south', 'east', 'west', 'n', 's', 'e', 'w'].includes(cmd)) {
+    else if (['north', 'south', 'east', 'west', 'n', 's', 'e', 'w'].includes(cmd)) {
       const direction = cmd.length === 1 ? 
         { 'n': 'north', 's': 'south', 'e': 'east', 'w': 'west' }[cmd] || cmd : cmd;
       handleMove(direction);
@@ -64,7 +90,7 @@ const LocationView: React.FC = () => {
         return;
       } else {
         // Let AI handle it if object not found or not pickupable
-        await performQuickAction(command.trim());
+        await performQuickAction(originalCommand);
       }
     }
     // Handle attack commands with specific NPC matching
@@ -77,12 +103,12 @@ const LocationView: React.FC = () => {
         return;
       } else {
         // Let AI handle it if NPC not found or not hostile
-        await performQuickAction(command.trim());
+        await performQuickAction(originalCommand);
       }
     }
     // For all other commands, send the original command (preserving case and spacing) to AI
     else {
-      await performQuickAction(command.trim());
+      await performQuickAction(originalCommand);
     }
     
     setCommand('');
@@ -115,6 +141,35 @@ const LocationView: React.FC = () => {
           <button onClick={clearActionResponse} className="close-response">×</button>
         </div>
       )}
+
+      <div className="messages-window">
+        <div className="messages-header">
+          <h4>Activity Log</h4>
+        </div>
+        <div className="messages-scroll" ref={scrollAreaRef}>
+          {messages.map((msg, index) => {
+            const messageClass = msg.type === 'chat' ? 'message-chat' : 
+                               msg.type === 'action' ? 'message-action' : 'message-system';
+            
+            const formatTimestamp = (timestamp: string) => {
+              return new Date(timestamp).toLocaleTimeString([], { 
+                hour: '2-digit', 
+                minute: '2-digit' 
+              });
+            };
+
+            return (
+              <div key={`${msg.id}-${index}-${msg.timestamp}`} className={`message ${messageClass}`}>
+                <div className="message-header">
+                  <span className="message-sender">{msg.username}</span>
+                  <span className="message-time">{formatTimestamp(msg.timestamp)}</span>
+                </div>
+                <div className="message-content">{msg.message}</div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       {currentLocation.environment_data && Object.keys(currentLocation.environment_data).length > 0 && (
         <div className="environment-info">
@@ -259,7 +314,7 @@ const LocationView: React.FC = () => {
               type="text"
               value={command}
               onChange={(e) => setCommand(e.target.value)}
-              placeholder="Enter command (e.g., 'look', 'north', 'get sword', 'attack goblin')..."
+              placeholder="Enter command or chat (e.g., 'north', 'get sword', 'say hello')..."
               className="command-input"
               disabled={currentCombat !== null}
             />

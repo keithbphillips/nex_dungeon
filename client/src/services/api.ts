@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { User, Player, Location, NPC } from '../types';
+import { Player } from '../types';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:3001/api';
 
@@ -96,8 +96,8 @@ export const gameAPI = {
     return response.data;
   },
 
-  generateItem: async (itemType: string = 'random') => {
-    const response = await api.post('/game/generate/item', { itemType });
+  generateItem: async (itemType: string = 'random', addToInventory: boolean = false) => {
+    const response = await api.post('/game/generate/item', { itemType, addToInventory });
     return response.data;
   },
 
@@ -169,6 +169,27 @@ export const gameAPI = {
 
   fleeCombat: async (combatSessionId: number) => {
     const response = await api.post('/game/combat/flee', { combatSessionId });
+    return response.data;
+  },
+
+  // Character Classes
+  getCharacterClasses: async () => {
+    const response = await api.get('/game/classes');
+    return response.data;
+  },
+
+  getCharacterClassInfo: async (className: string) => {
+    const response = await api.get(`/game/classes/${className}`);
+    return response.data;
+  },
+
+  setPlayerClass: async (className: string) => {
+    const response = await api.post('/game/player/class', { className });
+    return response.data;
+  },
+
+  getPlayerAbilities: async () => {
+    const response = await api.get('/game/player/abilities');
     return response.data;
   },
 };

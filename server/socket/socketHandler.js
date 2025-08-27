@@ -41,6 +41,7 @@ const socketHandler = (io) => {
       [socket.userId]
     );
 
+    // Only notify OTHER players in the location about the new arrival
     socket.to(`location_${socket.locationId}`).emit('playerJoined', {
       username: socket.username,
       playerId: socket.playerId,
@@ -104,6 +105,7 @@ const socketHandler = (io) => {
       try {
         const { newLocationId } = data;
         
+        // Only broadcast to OTHER players, not the moving player themselves
         if (socket.locationId) {
           socket.leave(`location_${socket.locationId}`);
           socket.to(`location_${socket.locationId}`).emit('playerLeft', {
@@ -116,6 +118,7 @@ const socketHandler = (io) => {
         socket.locationId = newLocationId;
         socket.join(`location_${newLocationId}`);
         
+        // Only notify OTHER players in the new location
         socket.to(`location_${newLocationId}`).emit('playerJoined', {
           username: socket.username,
           playerId: socket.playerId,
@@ -156,6 +159,7 @@ const socketHandler = (io) => {
         );
 
         if (socket.locationId) {
+          // Only notify OTHER players about the disconnection
           socket.to(`location_${socket.locationId}`).emit('playerLeft', {
             username: socket.username,
             playerId: socket.playerId,

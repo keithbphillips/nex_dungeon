@@ -3,9 +3,10 @@ import { useGame } from '../../contexts/GameContext';
 
 interface GameActionsProps {
   onOpenInventory: () => void;
+  onOpenClassSelector: () => void;
 }
 
-const GameActions: React.FC<GameActionsProps> = ({ onOpenInventory }) => {
+const GameActions: React.FC<GameActionsProps> = ({ onOpenInventory, onOpenClassSelector }) => {
   const [isGenerating, setIsGenerating] = useState(false);
   const { 
     currentLocation, 
@@ -116,6 +117,12 @@ const GameActions: React.FC<GameActionsProps> = ({ onOpenInventory }) => {
             onClick={onOpenInventory}
           >
             Inventory
+          </button>
+          <button 
+            className="action-btn class-btn" 
+            onClick={onOpenClassSelector}
+          >
+            Choose Class
           </button>
         </div>
       </div>

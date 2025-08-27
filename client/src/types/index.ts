@@ -4,6 +4,16 @@ export interface User {
   email: string;
 }
 
+export interface PlayerLevelInfo {
+  level: number;
+  totalExperience: number;
+  experienceInCurrentLevel: number;
+  experienceNeededForNextLevel: number;
+  experienceToNextLevel: number;
+  maxHealth: number;
+  progressPercent: number;
+}
+
 export interface Player {
   id: number;
   user_id: number;
@@ -16,6 +26,8 @@ export interface Player {
   inventory: InventoryItem[];
   stats: PlayerStats;
   is_online: boolean;
+  character_class?: string;
+  levelInfo?: PlayerLevelInfo;
 }
 
 export interface Location {
@@ -74,9 +86,11 @@ export interface Item {
 }
 
 export interface InventoryItem extends Item {
+  instance_id?: number;
   quantity: number;
   equipped?: boolean;
   slot?: EquipmentSlot;
+  condition_durability?: number;
 }
 
 export enum ItemType {
@@ -290,12 +304,13 @@ export interface CombatSession {
 
 export interface CombatLogEntry {
   actor: string;
-  action: 'attack' | 'defend' | 'use_item' | 'gained_experience';
+  action: 'attack' | 'defend' | 'use_item' | 'gained_experience' | 'leveled_up';
   target?: string;
   damage?: number;
   defenseBlocked?: number;
   result?: 'killed' | 'damaged' | 'healed' | 'missed';
   value?: number; // For experience gained, item effects, etc.
+  healthIncrease?: number; // For level up health increase
 }
 
 export interface CombatAction {

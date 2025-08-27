@@ -169,7 +169,7 @@ const gameReducer = (state: typeof initialState, action: GameAction): typeof ini
 
 export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, dispatch] = useReducer(gameReducer, initialState);
-  const { isAuthenticated, token } = useAuth();
+  const { isAuthenticated, token, user } = useAuth();
 
   const loadLocation = useCallback(async (locationId?: number) => {
     if (!isAuthenticated) return;
@@ -240,6 +240,23 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const response = await gameAPI.movePlayer(direction);
       if (response.success) {
+        // Handle experience gain and level up notifications
+        if (response.expGained && response.expGained > 0) {
+          dispatch({ 
+            type: 'SET_ACTION_RESPONSE', 
+            payload: `You gained ${response.expGained} experience!${
+              response.newLocation ? ' (New location discovered!)' : ''
+            }` 
+          });
+        }
+        
+        if (response.leveledUp) {
+          dispatch({ 
+            type: 'SET_ACTION_RESPONSE', 
+            payload: `🎉 Level Up! You are now level ${response.newLevel}!` 
+          });
+        }
+        
         socketService.notifyPlayerMoved(response.newLocationId);
         return true;
       }
@@ -452,6 +469,8 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
             return `${entry.actor} attacks ${entry.target} for ${entry.damage} damage${entry.defenseBlocked ? ` (${entry.defenseBlocked} blocked)` : ''}`;
           } else if (entry.action === 'gained_experience') {
             return `${entry.actor} gained ${entry.value} experience!`;
+          } else if (entry.action === 'leveled_up') {
+            return `🎉 ${entry.actor} leveled up to level ${entry.value}!${entry.healthIncrease ? ` (+${entry.healthIncrease} health)` : ''}`;
           }
           return `${entry.actor} performs ${entry.action}`;
         }).join('\n');
@@ -505,11 +524,17 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
 
         socketService.on('playerJoined', (data: any) => {
-          dispatch({ type: 'PLAYER_JOINED', payload: data });
+          // Don't show messages about the current player joining
+          if (data.username !== user?.username) {
+            dispatch({ type: 'PLAYER_JOINED', payload: data });
+          }
         });
 
         socketService.on('playerLeft', (data: any) => {
-          dispatch({ type: 'PLAYER_LEFT', payload: data });
+          // Don't show messages about the current player leaving
+          if (data.username !== user?.username) {
+            dispatch({ type: 'PLAYER_LEFT', payload: data });
+          }
         });
 
         socketService.on('locationUpdate', (data: any) => {

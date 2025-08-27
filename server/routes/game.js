@@ -3,6 +3,9 @@ const db = require('../db/connection');
 const ollamaService = require('../services/ollamaService');
 const { authenticateToken } = require('../middleware/auth');
 const containerManager = require('../utils/containerLogic');
+const experienceService = require('../services/experienceService');
+const characterClassService = require('../services/characterClassService');
+const durabilityService = require('../services/durabilityService');
 
 const router = express.Router();
 
@@ -17,7 +20,13 @@ router.get('/player', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Player not found' });
     }
 
-    res.json(result.rows[0]);
+    // Get level information
+    const levelInfo = await experienceService.getPlayerLevelInfo(result.rows[0].id);
+    
+    res.json({
+      ...result.rows[0],
+      levelInfo
+    });
   } catch (error) {
     console.error('Get player error:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -306,6 +315,17 @@ router.post('/move', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Cannot move in that direction' });
     }
 
+    // Check if this is a new location for the player
+    const visitedResult = await db.query(
+      `SELECT COUNT(*) as visit_count FROM game_events 
+       WHERE player_id = (SELECT id FROM players WHERE user_id = $1) 
+       AND event_type = 'move' 
+       AND event_data->>'to' = $2`,
+      [req.user.userId, targetLocationId.toString()]
+    );
+
+    const isNewLocation = visitedResult.rows[0].visit_count == 0;
+
     await db.query(
       'UPDATE players SET current_location_id = $1 WHERE user_id = $2',
       [targetLocationId, req.user.userId]
@@ -316,7 +336,25 @@ router.post('/move', authenticateToken, async (req, res) => {
       [req.user.userId, 'move', JSON.stringify({ from: currentLocationId, to: targetLocationId, direction }), targetLocationId]
     );
 
-    res.json({ success: true, newLocationId: targetLocationId });
+    // Award experience for discovering a new location
+    let expResult = null;
+    if (isNewLocation) {
+      const playerId = (await db.query('SELECT id FROM players WHERE user_id = $1', [req.user.userId])).rows[0].id;
+      expResult = await experienceService.awardExperience(
+        playerId, 
+        experienceService.getExperienceValues().exploration.discover_location,
+        'location_discovery'
+      );
+    }
+
+    res.json({ 
+      success: true, 
+      newLocationId: targetLocationId,
+      newLocation: isNewLocation,
+      expGained: expResult?.expGained || 0,
+      leveledUp: expResult?.leveledUp || false,
+      newLevel: expResult?.newLevel
+    });
   } catch (error) {
     console.error('Move error:', error);
     res.status(500).json({ error: 'Internal server error' });
@@ -600,11 +638,11 @@ router.get('/inventory', authenticateToken, async (req, res) => {
 
 router.post('/generate/item', authenticateToken, async (req, res) => {
   try {
-    const { itemType = 'random' } = req.body;
+    const { itemType = 'random', addToInventory = false } = req.body;
     
     // Get player's current location and level for context
     const playerResult = await db.query(`
-      SELECT p.level, p.current_location_id, l.name as location_name, l.description
+      SELECT p.id as player_id, p.level, p.current_location_id, l.name as location_name, l.description
       FROM players p 
       JOIN locations l ON p.current_location_id = l.id 
       WHERE p.user_id = $1
@@ -625,7 +663,7 @@ router.post('/generate/item', authenticateToken, async (req, res) => {
 
     const item = aiResult.item;
     
-    // Insert the generated item
+    // Insert the generated item template
     const insertResult = await db.query(`
       INSERT INTO items (name, description, type, category, rarity, properties, stackable, max_stack, weight, value, requirements, effects, generated_by_ai) 
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *
@@ -645,15 +683,34 @@ router.post('/generate/item', authenticateToken, async (req, res) => {
       true
     ]);
 
+    const newItem = insertResult.rows[0];
+
+    // If requested, add directly to player inventory (for testing)
+    let itemInstance = null;
+    if (addToInventory) {
+      const instanceResult = await db.query(`
+        INSERT INTO item_instances (item_id, quantity, owner_player_id, condition_durability)
+        VALUES ($1, $2, $3, $4) RETURNING *
+      `, [
+        newItem.id,
+        1,
+        player.player_id,
+        newItem.properties?.max_durability || 100
+      ]);
+      itemInstance = instanceResult.rows[0];
+    }
+
     // Log the generation
     await db.query(
       'INSERT INTO ai_generations (content_type, content_id, prompt_used, tokens_used) VALUES ($1, $2, $3, $4)',
-      ['item', insertResult.rows[0].id, 'Item generation', aiResult.tokens || 0]
+      ['item', newItem.id, 'Item generation', aiResult.tokens || 0]
     );
 
     res.json({
       success: true,
-      item: insertResult.rows[0]
+      item: newItem,
+      instance: itemInstance,
+      addedToInventory: addToInventory
     });
   } catch (error) {
     console.error('Generate item error:', error);
@@ -748,22 +805,50 @@ router.post('/item/equip', authenticateToken, async (req, res) => {
     }
     const playerId = playerResult.rows[0].id;
 
+    // Check if the item belongs to the player
+    const itemCheck = await db.query(
+      'SELECT ii.id, i.name FROM item_instances ii JOIN items i ON ii.item_id = i.id WHERE ii.id = $1 AND ii.owner_player_id = $2',
+      [itemId, playerId]
+    );
+
+    if (itemCheck.rows.length === 0) {
+      return res.status(404).json({ error: 'Item not found in your inventory' });
+    }
+
+    const itemName = itemCheck.rows[0].name;
+
     // Unequip any item currently in this slot
     await db.query(
-      'UPDATE player_inventory SET equipped = FALSE, equipment_slot = NULL WHERE player_id = $1 AND equipment_slot = $2',
+      'UPDATE item_instances SET equipped = FALSE, equipment_slot = NULL WHERE owner_player_id = $1 AND equipment_slot = $2',
       [playerId, slot]
     );
 
     // Equip the new item
-    await db.query(
-      'UPDATE player_inventory SET equipped = TRUE, equipment_slot = $3 WHERE player_id = $1 AND item_id = $2',
-      [playerId, itemId, slot]
+    const isCurrentlyEquipped = await db.query(
+      'SELECT equipped FROM item_instances WHERE id = $1',
+      [itemId]
     );
 
-    res.json({ success: true, message: 'Item equipped' });
+    if (isCurrentlyEquipped.rows[0]?.equipped) {
+      // Unequip the item
+      await db.query(
+        'UPDATE item_instances SET equipped = FALSE, equipment_slot = NULL WHERE id = $1',
+        [itemId]
+      );
+      res.json({ success: true, message: `${itemName} unequipped` });
+    } else {
+      // Equip the item
+      await db.query(
+        'UPDATE item_instances SET equipped = TRUE, equipment_slot = $1 WHERE id = $2',
+        [slot, itemId]
+      );
+      res.json({ success: true, message: `${itemName} equipped` });
+    }
+
   } catch (error) {
-    console.error('Equip item error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('EQUIP ITEM ERROR:', error);
+    console.error('Stack:', error.stack);
+    res.status(500).json({ error: 'Internal server error', details: error.message });
   }
 });
 
@@ -777,12 +862,12 @@ router.post('/item/use', authenticateToken, async (req, res) => {
     }
     const playerId = playerResult.rows[0].id;
 
-    // Get item details
+    // Get item details using item_instances
     const itemResult = await db.query(`
-      SELECT i.*, pi.quantity 
+      SELECT i.*, ii.quantity, ii.id as instance_id, ii.condition_durability
       FROM items i 
-      JOIN player_inventory pi ON i.id = pi.item_id 
-      WHERE pi.player_id = $1 AND i.id = $2
+      JOIN item_instances ii ON i.id = ii.item_id 
+      WHERE ii.owner_player_id = $1 AND ii.id = $2
     `, [playerId, itemId]);
 
     if (itemResult.rows.length === 0) {
@@ -790,6 +875,11 @@ router.post('/item/use', authenticateToken, async (req, res) => {
     }
 
     const item = itemResult.rows[0];
+    
+    // Check durability for non-consumables
+    if (item.type !== 'consumable' && item.condition_durability <= 10) {
+      return res.status(400).json({ error: 'Item is too damaged to use' });
+    }
 
     // Apply item effects (simplified)
     if (item.effects && item.effects.length > 0) {
@@ -807,13 +897,22 @@ router.post('/item/use', authenticateToken, async (req, res) => {
     if (item.type === 'consumable') {
       if (item.quantity > 1) {
         await db.query(
-          'UPDATE player_inventory SET quantity = quantity - 1 WHERE player_id = $1 AND item_id = $2',
-          [playerId, itemId]
+          'UPDATE item_instances SET quantity = quantity - 1 WHERE id = $1',
+          [item.instance_id]
         );
       } else {
         await db.query(
-          'DELETE FROM player_inventory WHERE player_id = $1 AND item_id = $2',
-          [playerId, itemId]
+          'DELETE FROM item_instances WHERE id = $1',
+          [item.instance_id]
+        );
+      }
+    } else {
+      // For non-consumables, damage the item slightly when used
+      if (item.condition_durability > 0) {
+        const newDurability = Math.max(0, item.condition_durability - 2);
+        await db.query(
+          'UPDATE item_instances SET condition_durability = $1 WHERE id = $2',
+          [newDurability, item.instance_id]
         );
       }
     }
@@ -824,8 +923,9 @@ router.post('/item/use', authenticateToken, async (req, res) => {
       effects: item.effects || []
     });
   } catch (error) {
-    console.error('Use item error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    console.error('USE ITEM ERROR:', error);
+    console.error('Stack:', error.stack);
+    res.status(500).json({ error: 'Internal server error', details: error.message });
   }
 });
 
@@ -1140,6 +1240,209 @@ router.post('/combat/flee', authenticateToken, async (req, res) => {
     });
   } catch (error) {
     console.error('Flee combat error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Character Class Endpoints
+
+router.get('/classes', authenticateToken, async (req, res) => {
+  try {
+    const classes = characterClassService.getAllClasses();
+    res.json(classes);
+  } catch (error) {
+    console.error('Get classes error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.get('/classes/:className', authenticateToken, async (req, res) => {
+  try {
+    const { className } = req.params;
+    const classInfo = characterClassService.getClassInfo(className);
+    
+    if (!classInfo) {
+      return res.status(404).json({ error: 'Character class not found' });
+    }
+
+    res.json(classInfo);
+  } catch (error) {
+    console.error('Get class info error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/player/class', authenticateToken, async (req, res) => {
+  try {
+    const { className } = req.body;
+    
+    if (!className) {
+      return res.status(400).json({ error: 'Character class is required' });
+    }
+
+    // Get player ID
+    const playerResult = await db.query(
+      'SELECT id, character_class FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const player = playerResult.rows[0];
+    
+    // Check if player already has a class (prevent class changes for now)
+    if (player.character_class && player.character_class !== 'warrior') {
+      return res.status(400).json({ error: 'Character class already set' });
+    }
+
+    const result = await characterClassService.setPlayerClass(player.id, className);
+    
+    res.json({
+      success: true,
+      message: `Character class set to ${result.classInfo.name}!`,
+      classInfo: result.classInfo,
+      newStats: result.newStats
+    });
+  } catch (error) {
+    console.error('Set player class error:', error);
+    res.status(500).json({ error: error.message || 'Internal server error' });
+  }
+});
+
+router.get('/player/abilities', authenticateToken, async (req, res) => {
+  try {
+    const playerResult = await db.query(
+      'SELECT id FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const abilities = await characterClassService.getPlayerAbilities(playerResult.rows[0].id);
+    res.json({ abilities });
+  } catch (error) {
+    console.error('Get player abilities error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// Item Durability Endpoints
+
+router.post('/item/repair', authenticateToken, async (req, res) => {
+  try {
+    const { itemInstanceId, repairAmount = 25 } = req.body;
+    
+    if (!itemInstanceId) {
+      return res.status(400).json({ error: 'Item instance ID is required' });
+    }
+
+    // Verify the item belongs to the player
+    const ownershipResult = await db.query(
+      `SELECT ii.owner_player_id, p.user_id 
+       FROM item_instances ii 
+       JOIN players p ON ii.owner_player_id = p.id 
+       WHERE ii.id = $1`,
+      [itemInstanceId]
+    );
+
+    if (ownershipResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Item not found' });
+    }
+
+    if (ownershipResult.rows[0].user_id !== req.user.userId) {
+      return res.status(403).json({ error: 'You do not own this item' });
+    }
+
+    // TODO: Add cost/material requirements for repair
+    const repairCost = Math.ceil(repairAmount * 2); // 2 gold per durability point
+    
+    const result = await durabilityService.repairItem(itemInstanceId, repairAmount, repairCost);
+    
+    if (!result.success) {
+      return res.status(400).json({ error: result.error });
+    }
+
+    res.json({
+      success: true,
+      message: result.message,
+      itemName: result.itemName,
+      repairAmount: result.repairAmount,
+      newDurability: result.newDurability,
+      conditionLabel: result.conditionLabel,
+      cost: result.cost
+    });
+  } catch (error) {
+    console.error('Repair item error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.get('/player/damaged-items', authenticateToken, async (req, res) => {
+  try {
+    const playerResult = await db.query(
+      'SELECT id FROM players WHERE user_id = $1',
+      [req.user.userId]
+    );
+
+    if (playerResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Player not found' });
+    }
+
+    const damagedItems = await durabilityService.getPlayerDamagedItems(playerResult.rows[0].id);
+    res.json({ damagedItems });
+  } catch (error) {
+    console.error('Get damaged items error:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+router.post('/item/damage', authenticateToken, async (req, res) => {
+  try {
+    const { itemInstanceId, usageType, customLoss } = req.body;
+    
+    if (!itemInstanceId || !usageType) {
+      return res.status(400).json({ error: 'Item instance ID and usage type are required' });
+    }
+
+    // Verify the item belongs to the player
+    const ownershipResult = await db.query(
+      `SELECT ii.owner_player_id, p.user_id 
+       FROM item_instances ii 
+       JOIN players p ON ii.owner_player_id = p.id 
+       WHERE ii.id = $1`,
+      [itemInstanceId]
+    );
+
+    if (ownershipResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Item not found' });
+    }
+
+    if (ownershipResult.rows[0].user_id !== req.user.userId) {
+      return res.status(403).json({ error: 'You do not own this item' });
+    }
+
+    const result = await durabilityService.damageItem(itemInstanceId, usageType, customLoss);
+    
+    if (!result.success) {
+      return res.status(400).json({ error: result.error });
+    }
+
+    res.json({
+      success: true,
+      message: result.message,
+      itemName: result.itemName,
+      durabilityLoss: result.durabilityLoss,
+      newDurability: result.newDurability,
+      conditionLabel: result.conditionLabel,
+      isBroken: result.isBroken,
+      isDestroyed: result.isDestroyed
+    });
+  } catch (error) {
+    console.error('Damage item error:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
 });

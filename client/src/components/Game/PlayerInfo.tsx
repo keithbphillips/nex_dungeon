@@ -20,7 +20,14 @@ const PlayerInfo: React.FC = () => {
     <div className="player-info">
       <div className="player-header">
         <h3>{player.name}</h3>
-        <span className="player-level">Level {player.level}</span>
+        <div className="player-level-class">
+          <span className="player-level">Level {player.level}</span>
+          {player.character_class && (
+            <span className="player-class">
+              {player.character_class.charAt(0).toUpperCase() + player.character_class.slice(1)}
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="player-stats">
@@ -37,10 +44,26 @@ const PlayerInfo: React.FC = () => {
           </div>
         </div>
 
-        <div className="experience">
-          <label>Experience:</label>
-          <span className="exp-value">{player.experience}</span>
-        </div>
+        {player.levelInfo && (
+          <div className="experience-section">
+            <div className="experience-bar">
+              <label>Experience:</label>
+              <div className="bar-container">
+                <div 
+                  className="exp-fill" 
+                  style={{ width: `${player.levelInfo.progressPercent}%` }}
+                />
+                <span className="exp-text">
+                  {player.levelInfo.experienceInCurrentLevel}/{player.levelInfo.experienceNeededForNextLevel}
+                </span>
+              </div>
+            </div>
+            <div className="exp-details">
+              <span className="total-exp">Total: {player.levelInfo.totalExperience}</span>
+              <span className="exp-to-next">To next: {player.levelInfo.experienceToNextLevel}</span>
+            </div>
+          </div>
+        )}
 
         <div className="attributes">
           <h4>Attributes:</h4>

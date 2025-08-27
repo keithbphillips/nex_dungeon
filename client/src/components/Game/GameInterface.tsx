@@ -2,16 +2,17 @@ import React, { useEffect, useState } from 'react';
 import { useGame } from '../../contexts/GameContext';
 import { useAuth } from '../../contexts/AuthContext';
 import LocationView from './LocationView';
-import ChatPanel from './ChatPanel';
 import PlayerInfo from './PlayerInfo';
 import GameActions from './GameActions';
 import InventoryModal from './InventoryModal';
 import CombatInterface from './CombatInterface';
+import CharacterClassSelector from './CharacterClassSelector';
 
 const GameInterface: React.FC = () => {
   const { loadLocation, currentLocation, loading, error, inventory, loadInventory, currentCombat } = useGame();
   const { player, logout } = useAuth();
   const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [classSelectionOpen, setClassSelectionOpen] = useState(false);
 
   useEffect(() => {
     if (player && !currentLocation) {
@@ -57,7 +58,10 @@ const GameInterface: React.FC = () => {
         <div className="left-panel">
           <PlayerInfo />
           {currentCombat && <CombatInterface />}
-          <GameActions onOpenInventory={() => setInventoryOpen(true)} />
+          <GameActions 
+            onOpenInventory={() => setInventoryOpen(true)} 
+            onOpenClassSelector={() => setClassSelectionOpen(true)}
+          />
         </div>
 
         <div className="main-panel">
@@ -68,10 +72,6 @@ const GameInterface: React.FC = () => {
             </div>
           )}
         </div>
-
-        <div className="right-panel">
-          <ChatPanel />
-        </div>
       </div>
 
       <InventoryModal
@@ -79,6 +79,16 @@ const GameInterface: React.FC = () => {
         onClose={() => setInventoryOpen(false)}
         inventory={inventory}
         onInventoryChange={loadInventory}
+      />
+
+      <CharacterClassSelector
+        isOpen={classSelectionOpen}
+        onClose={() => setClassSelectionOpen(false)}
+        onClassSelected={(className) => {
+          console.log('Class selected:', className);
+          // Reload player data to show new class
+          loadLocation();
+        }}
       />
     </div>
   );
